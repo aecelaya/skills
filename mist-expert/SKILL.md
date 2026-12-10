@@ -98,7 +98,8 @@ Passes on to the three stages: `--nfolds`, `--num-workers-analyze`, `--verify`,
 `--patch-size`, `--loss`, `--composite-loss-weighting`, `--epochs`,
 `--warmup-epochs`, `--batch-size-per-gpu`, `--learning-rate`, `--lr-scheduler`,
 `--optimizer`, `--l2-penalty`, `--folds`, `--num-workers-evaluate`,
-`--val-percent`, `--validate-every`, `--pretrained-weights`,
+`--val-percent`, `--validate-every`, `--max-val-cases` (main, unreleased),
+`--pretrained-weights`,
 `--pretrained-config`, `--input-channel-strategy`, `--overwrite` (to all three
 stages). Every `mist_train` flag except `--resume` is passed on (a test in
 `tests/cli/test_run_all_entrypoint.py` enforces this).
@@ -161,7 +162,12 @@ problem; strongly recommend rerunning `mist_preprocess`.
 --val-percent             Share of each fold's training cases to hold out for
                           validation (default: 0.0). Also decides which model is
                           saved; see Custom Cross-Validation.
---validate-every          Validate every N epochs, always on the last (default: 25)
+--validate-every          Validate every N epochs, always on the last (default: 25).
+                          On main (unreleased): the last epoch is validated only
+                          with --val-percent above 0.
+--max-val-cases           Main, unreleased. With --val-percent 0, validate on at
+                          most N held-out cases, the same ones each time
+                          (default: 20 in new configs)
 --resume                  Resume from last checkpoint. Warns if --val-percent or
                           --validate-every differ from the saved run.
 --pretrained-weights      Path to pretrained checkpoint for encoder init (MIST, MISFIT,
@@ -1030,6 +1036,25 @@ decides which model is saved to `models/fold_{fold}.pt`:
   the lowest validation loss after exponential smoothing (decay 0.9). MIST warns
   if this leaves fewer than 5 validation cases.
 
+Validation scores whole volumes: sliding-window inference over each validation
+case, then soft Dice over the foreground classes. This is deliberate. Unlike
+nnU-Net's patch pseudo-Dice, it sees false positives away from the foreground
+and the seams between windows, so it is the better signal for choosing a model.
+Don't suggest replacing it with patch-based validation. If validation is slow,
+suggest a larger `validate_every`, or on main `max_val_cases` (below).
+
+On main (unreleased), with `val_percent` 0, validation uses at most
+`training.max_val_cases` held-out cases (20 in new configs, `--max-val-cases`),
+chosen from `seed` and the fold, so every pass scores the same cases, and at
+least one per GPU. The last epoch isn't validated, since `test_on_fold` predicts
+every held-out case right after training. `null`, or a config without the key,
+validates the whole held-out fold. Splits (`val_percent` above 0) are never
+capped. Reported case: KiTS on one A100 trained at ~24 s per epoch, but each
+whole-fold validation (~98 cases) took ~20 minutes, about 13 hours per fold at
+the defaults. To cap a run that is already training, stop it and run
+`mist_train --resume --max-val-cases 20` with a MIST that has the change; the
+setting is saved to `config.json`, and the curve shifts at the resume epoch.
+
 ---
 
 ## Accelerator Detection and Data Loaders
@@ -1145,6 +1170,49 @@ Kubernetes `runAsUser`, Apptainer/Singularity on HPC):
   or more).
 - **Shared memory:** `--ipc=host`, or a large `--shm-size`, for the data loader
   workers.
+
+---
+
+## On main, unreleased (after 3.0.1)
+
+These are on the `main` branch of the fork, not in a release. Tell users they
+need to install from that branch to get them.
+
+- **Zarr stores** (`pip install "mist-medical[zarr]"`, Zarr 3, Python 3.11+):
+  `mist_preprocess`, `mist_train` and `mist_run_all` take `--zarr STORE`
+  instead of `--numpy DIR` (exactly one is required). A store holds one group
+  per case with chunked, Blosc/Zstd `image`, `label`, `dtm` arrays and
+  `foreground/` locations, so training reads only the chunks a patch overlaps.
+  Meant for NFS and other network storage; on local disks NumPy is as fast or
+  faster. `STORE` can be a path or an `s3://`/`gs://` URL. `--zarr-chunks X Y Z`
+  overrides the chunk shape; `--zarr-shards false` writes one file per chunk
+  instead of one shard per array. `mist_train` stops early if `--numpy` gets a
+  Zarr store or `--zarr` gets NumPy data. `examples/benchmark_data_formats.py`
+  times the loader on both.
+- **Storage planning:** new configs have `preprocessing.zarr` with
+  `chunks: "auto"`. Preprocessing writes one representative case and times
+  crop reads for 32, 64, 128 and 256 voxel chunks on the destination
+  filesystem, preferring the lowest read amplification when speeds are within
+  25%. Results go under `planning.storage`. URL stores keep conservative chunks.
+  Training never rechunks an existing store.
+- **Loader worker planning:** new configs set
+  `training.hardware.num_cpu_workers: "auto"`. For Zarr on a GPU, the first
+  `mist_train` calibrates 4, 8 and 12 workers in a subprocess against real
+  training steps and saves the choice and a fingerprint under
+  `planning.data_loading`. The fingerprint covers GPU model, cuDNN, the job's
+  CPU and memory limits, versions, store and model settings, but not the
+  hostname, so identical cluster nodes reuse one calibration. NumPy, CPU-only
+  or failed calibrations use min(4, CPUs per GPU). `--num-cpu-workers N` forces
+  a count; `--num-cpu-workers auto` turns calibration on for an older config.
+  Zarr runtime settings are under `training.hardware.zarr` (`read_threads`,
+  `local_cache`, `max_open_files`, `index_cache_mb`, `prefetch_factor`). Docs:
+  `docs/zarr_planning.md`.
+- **Validation memory fix:** whole-volume validation Dice is computed in
+  bounded FP32 tiles on the CPU (`mist/loss_functions/validation.py`,
+  `cpu_validation_dice`), with the same formula as before, so large volumes no
+  longer run the GPU out of memory.
+- **Validation case cap:** `training.max_val_cases` / `--max-val-cases`; see
+  [Custom Cross-Validation](#custom-cross-validation).
 
 ---
 
