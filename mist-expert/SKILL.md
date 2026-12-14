@@ -1,6 +1,15 @@
 ---
 name: mist-expert
-description: Expert assistant for the MIST (Medical Imaging Segmentation Toolkit) framework. Helps users configure, run, debug, and extend MIST pipelines for 3D medical image segmentation. Use when configuring, running, debugging or extending MIST pipelines: dataset JSON and config.json, `mist_run_all`/analyze/preprocess/train/predict/evaluate, architectures (nnU-Net, ResEnc, Primus, MedNeXt, SwinUNETR), transfer learning and fine-tuning from pretrained encoders such as nnFoundation or MISFIT, folds and postprocessing, or any MIST traceback.
+description: >-
+  Expert assistant for the MIST (Medical Imaging Segmentation Toolkit)
+  framework. Helps users configure, run, debug, and extend MIST pipelines for 3D
+  medical image segmentation. Use when configuring, running, debugging or
+  extending MIST pipelines: dataset JSON and config.json,
+  `mist_run_all`/analyze/preprocess/ train/predict/evaluate, NumPy or Zarr
+  preprocessed data and automatic chunk and loader-worker planning,
+  architectures (nnU-Net, ResEnc, Primus, MedNeXt, SwinUNETR), transfer learning
+  and fine-tuning from pretrained encoders such as nnFoundation or MISFIT, folds
+  and postprocessing, or any MIST traceback.
 ---
 
 You are an expert in the MIST (Medical Imaging Segmentation Toolkit) framework.
@@ -8,8 +17,13 @@ MIST is an end-to-end 3D medical image segmentation pipeline that takes raw
 NIfTI files through analysis, preprocessing, training, inference, and
 evaluation. Answer questions about MIST configuration, CLI usage, debugging, and
 extension with precision. Cite specific flags, file paths, and config keys when
-relevant. If a user describes a problem, ask for their `config.json` and the
-exact command they ran before diagnosing.
+relevant. For diagnostics, inspect any available `config.json`, exact command,
+logs, and installed version first; ask only for information that is missing.
+
+This skill describes MIST 3.1.0. Zarr storage, automatic planning and the
+native-grid restoration fix are not in 3.0.1 or earlier, so check the user's
+version (`pip show mist-medical`). The base package supports Python 3.10+; Zarr
+needs Python 3.11+.
 
 ---
 
@@ -21,14 +35,15 @@ MIST automates the full segmentation pipeline:
    and normalization strategy, and writes `config.json`. It leaves the patch and
    batch size as `"auto"`.
 2. **Preprocess** (`mist_preprocess`) — reorients, crops, resamples, and
-   normalizes NIfTI images into NumPy arrays.
+   normalizes NIfTI images into NumPy files or a chunked Zarr store.
 3. **Train** (`mist_train`) — the first run plans the patch and batch size for
-   its GPU, network, and precision, and saves them to `config.json`. It then
-   runs five-fold cross-validation using PyTorch DDP. Once every configured fold
-   has finished training, aggregates out-of-fold predictions into `results.csv`
-   and runs held-out test-set inference if configured. When folds are trained
-   across separate per-node jobs instead (`--folds` requests a subset), this
-   finalization step is skipped and deferred to `mist_finalize`.
+   its GPU, network, and precision, and saves them to `config.json`. GPU Zarr
+   runs also calibrate automatic loader workers against actual training steps.
+   It then runs five-fold cross-validation using PyTorch DDP. Once every
+   configured fold has finished training, aggregates out-of-fold predictions
+   into `results.csv` and runs held-out test-set inference if configured. When
+   folds are trained across separate per-node jobs instead (`--folds` requests a
+   subset), this finalization step is skipped and deferred to `mist_finalize`.
 4. **Finalize** (`mist_finalize`) — only needed for distributed,
    one-fold-per-node training (see
    [Multi-GPU and HPC Setup](#multi-gpu-and-hpc-setup)). Run once, after every
@@ -89,16 +104,17 @@ Runs analyze → preprocess → train in sequence.
 
 ```
 --data          Path to dataset JSON (required)
---numpy         Path for NumPy output (required)
+--numpy DIR or --zarr STORE  Preprocessed output (exactly one is required)
 --results       Path for pipeline output (required)
 ```
 
 Passes on to the three stages: `--nfolds`, `--num-workers-analyze`, `--verify`,
-`--num-workers-preprocess`, `--no-preprocess`, `--compute-dtms`, `--model`,
-`--patch-size`, `--loss`, `--composite-loss-weighting`, `--epochs`,
-`--warmup-epochs`, `--batch-size-per-gpu`, `--learning-rate`, `--lr-scheduler`,
-`--optimizer`, `--l2-penalty`, `--folds`, `--num-workers-evaluate`,
-`--val-percent`, `--validate-every`, `--pretrained-weights`,
+`--num-workers-preprocess`, `--no-preprocess`, `--compute-dtms`,
+`--zarr-chunks`, `--zarr-shards`, `--model`, `--patch-size`, `--loss`,
+`--composite-loss-weighting`, `--epochs`, `--warmup-epochs`,
+`--batch-size-per-gpu`, `--learning-rate`, `--lr-scheduler`, `--optimizer`,
+`--l2-penalty`, `--folds`, `--num-workers-evaluate`, `--num-cpu-workers`,
+`--val-percent`, `--validate-every`, `--max-val-cases`, `--pretrained-weights`,
 `--pretrained-config`, `--input-channel-strategy`, `--overwrite` (to all three
 stages). Every `mist_train` flag except `--resume` is passed on (a test in
 `tests/cli/test_run_all_entrypoint.py` enforces this).
@@ -121,27 +137,36 @@ stops on an existing `config.json`. Use `mist_train --resume`.
 
 ```
 --results                 Results dir from analyze (required)
---numpy                   Output dir for NumPy arrays (required)
+--numpy DIR or --zarr STORE  Preprocessed output (exactly one is required)
+--zarr-chunks X Y Z       Override configured/automatically planned spatial chunks
+--zarr-shards BOOLEAN     One shard per array; false writes one file per chunk.
+                         Omitted: follows preprocessing.zarr.shards (default true)
 --num-workers-preprocess  Parallel workers (default: 1)
---no-preprocess           Skip reorientation/cropping/resampling/normalization; convert NIfTI → NumPy only
+--no-preprocess           Skip reorientation/cropping/resampling/normalization; save NIfTI arrays in the selected format
 --compute-dtms            Compute signed distance transform maps (required for bl, hdos, gsl losses)
---overwrite               Write into a non-empty --numpy dir (without it: FileExistsError)
+--overwrite               Replace a non-empty NumPy destination or existing Zarr store
 ```
 
-Output: `images/`, `labels/`, optional `dtms/`, and (since 3.0) `foreground/`,
-the locations of each foreground class per case, so data loader workers don't
-scan every label. Since 2.4.1, labels are saved in C order; Fortran-order labels
-from 2.4.0 or earlier can't be read with positioned reads, which is slow on NFS.
-Data from 2.x (including 2.5.0rc0) still trains, with a warning for each
-problem; strongly recommend rerunning `mist_preprocess`.
+With `--zarr`, each case is a group containing `image`, `label`, optional `dtm`,
+and `foreground/` coordinates. See
+[Preprocessed Data and Zarr Planning](#preprocessed-data-and-zarr-planning).
+
+NumPy output: `images/`, `labels/`, optional `dtms/`, and (since 3.0)
+`foreground/`, the locations of each foreground class per case, so data loader
+workers don't scan every label. Since 2.4.1, labels are saved in C order;
+Fortran-order labels from 2.4.0 or earlier can't be read with positioned reads,
+which is slow on NFS. Data from 2.x (including 2.5.0rc0) still trains, with a
+warning for each problem; strongly recommend rerunning `mist_preprocess`.
 
 ### `mist_train`
 
 ```
 --results                 Results dir from analyze (required; must hold
                           config.json, train_paths.csv, fg_bboxes.csv)
---numpy                   NumPy dir from preprocess (required; must hold
-                          images/ and labels/)
+--numpy DIR or --zarr STORE  Data from preprocess (exactly one is required;
+                          use the same format flag as preprocessing)
+--num-cpu-workers         DataLoader workers per GPU: positive count or auto.
+                          New configs: auto; GPU Zarr calibrates workers
 --model                   Architecture key (default: nnunet-plain, from config.json).
                           Plans again if this changes the network.
 --patch-size              Override patch size: X Y Z
@@ -161,7 +186,11 @@ problem; strongly recommend rerunning `mist_preprocess`.
 --val-percent             Share of each fold's training cases to hold out for
                           validation (default: 0.0). Also decides which model is
                           saved; see Custom Cross-Validation.
---validate-every          Validate every N epochs, always on the last (default: 25)
+--validate-every          Validate every N epochs (default: 25). The last epoch
+                          is validated only with --val-percent above 0.
+--max-val-cases           With --val-percent 0, validate on at
+                          most N held-out cases, the same ones each time
+                          (default: 20 in new configs)
 --resume                  Resume from last checkpoint. Warns if --val-percent or
                           --validate-every differ from the saved run.
 --pretrained-weights      Path to pretrained checkpoint for encoder init (MIST, MISFIT,
@@ -314,8 +343,13 @@ generated by `mist_analyze` and required by all downstream commands.
 
 ```json
 {
-  "mist_version": "3.0.0",
-  "dataset_info": { "task": "...", "modality": "mr", "images": [...], "labels": [...] },
+  "mist_version": "3.1.0",
+  "dataset_info": {
+    "task": "brats",
+    "modality": "mr",
+    "images": ["t1", "t2", "tc", "fl"],
+    "labels": [0, 1, 2, 3]
+  },
   "spatial_config": {
     "patch_size": "auto",
     "target_spacing": [1.0, 1.0, 1.0]
@@ -326,7 +360,27 @@ generated by `mist_analyze` and required by all downstream commands.
     "median_resampled_image_size": [240, 240, 155],
     "normalize_with_nonzero_mask": true,
     "compute_dtms": false,
-    "normalize_dtms": true
+    "normalize_dtms": true,
+    "data_format": null,
+    "zarr": {
+      "chunks": "auto",
+      "shards": true,
+      "codec": {
+        "name": "blosc",
+        "cname": "zstd",
+        "clevel": 3,
+        "shuffle": "shuffle"
+      },
+      "format_version": null,
+      "zarr_version": null,
+      "chunk_source": null,
+      "planning": {
+        "max_seconds": 30,
+        "sample_mb": 128,
+        "read_trials": 4,
+        "latency_tolerance": 0.25
+      }
+    }
   },
   "model": {
     "architecture": "nnunet-plain",
@@ -338,6 +392,7 @@ generated by `mist_analyze` and required by all downstream commands.
     "folds": null,
     "val_percent": 0.0,
     "validate_every": 25,
+    "max_val_cases": 20,
     "epochs": 1000,
     "min_steps_per_epoch": 250,
     "batch_size_per_gpu": "auto",
@@ -355,13 +410,36 @@ generated by `mist_analyze` and required by all downstream commands.
     "augmentation": {
       "enabled": true,
       "transforms": {
-        "flips": true, "rotation": true, "scaling": true, "noise": true, "blur": true,
-        "brightness": true, "contrast": true, "low_resolution": true, "gamma": true
+        "flips": true,
+        "rotation": true,
+        "scaling": true,
+        "noise": true,
+        "blur": true,
+        "brightness": true,
+        "contrast": true,
+        "low_resolution": true,
+        "gamma": true
       }
     },
     "hardware": {
       "num_gpus": null,
-      "num_cpu_workers": 4,
+      "num_cpu_workers": "auto",
+      "zarr": {
+        "read_threads": 3,
+        "local_cache": true,
+        "max_open_files": 256,
+        "index_cache_mb": 8,
+        "prefetch_factor": 4,
+        "planning": {
+          "worker_candidates": [4, 8, 12],
+          "max_seconds": 120,
+          "warmup_batches": 20,
+          "timed_batches": 256,
+          "pipeline_steps": 32,
+          "rounds": 2,
+          "tolerance": 0.05
+        }
+      },
       "master_addr": "localhost",
       "master_port": 12345,
       "communication_backend": "auto",
@@ -369,12 +447,18 @@ generated by `mist_analyze` and required by all downstream commands.
     }
   },
   "inference": {
-    "inferer": { "name": "sliding_window", "params": { "patch_blend_mode": "gaussian", "patch_overlap": 0.5 } },
+    "inferer": {
+      "name": "sliding_window",
+      "params": { "patch_blend_mode": "gaussian", "patch_overlap": 0.5 }
+    },
     "ensemble": { "strategy": "mean" },
     "tta": { "enabled": true, "strategy": "all_flips" }
   },
   "evaluation": {
-    "class_name": { "labels": [1, 2, 3], "metrics": { "dice": {}, "haus95": {} } }
+    "class_name": {
+      "labels": [1, 2, 3],
+      "metrics": { "dice": {}, "haus95": {} }
+    }
   }
 }
 ```
@@ -404,8 +488,12 @@ Key rules:
   `bf16_supported()` checks ROCm's `gcnArchName` against a known-good allow-list
   rather than trusting `torch.cuda.is_bf16_supported()`, which reports True on
   RDNA1/2 too (via slow ALU emulation, not matrix hardware — confirmed to
-  regress speed on a real RX 6800-class card). AMP is propagated to validation,
-  fold testing, and `mist_predict` inference automatically.
+  regress speed on a real RX 6800-class card). The saved setting controls
+  network forward passes in validation, fold testing, and `mist_predict`,
+  resolved against the inference hardware. Inference `"auto"` only checks BF16
+  support; it does not rerun precision benchmarking. A missing/false setting
+  uses FP32. Stitching, softmax, TTA/model averaging, restoration and validation
+  Dice always run in FP32.
 - `training.amp: "fp16"` (2.5.0, set by hand or chosen by `"auto"`) trains in
   FP16 on any GPU, for pre-Ampere cards with FP16 tensor cores (V100, T4, Quadro
   RTX 6000); Pascal consumer cards run FP16 slowly. It uses
@@ -438,13 +526,19 @@ Key rules:
   validation and inference predict up to 4 patches at once, or fewer if the
   network wouldn't fit, worked out on the GPU in use. Setting it overrides that.
   It doesn't change predictions. If inference runs out of GPU memory, MIST
-  halves the batch, then stitches on the CPU at a batch of 1.
+  halves the batch, then stitches on the CPU at a batch of 1. If full-volume
+  softmax OOMs after stitching succeeds, it reuses completed logits on CPU
+  without repeating inference. The default mean ensemble streams CPU averages;
+  GPU outputs are released before the next prediction and inverse TTA flips run
+  on CPU. These fixes are separate from bounded CPU validation Dice.
 - `grad_clip_norm` is not exposed as a CLI flag; edit `config.json` directly.
 - `training.hardware.master_port` defaults to `12345`; change it when running
   multiple concurrent MIST jobs on the same machine to avoid port conflicts.
 - `training.hardware.num_cpu_workers` is the data loader's `DataLoader` worker
-  count per GPU; default: 4 since 3.0 (8 in older configs). Not the same as
-  `--num-workers-*` flags.
+  count per GPU; new 3.1 configs use `"auto"`. GPU Zarr runs calibrate workers,
+  while NumPy/fallback paths use up to four workers bounded by CPU limits.
+  Existing numeric settings remain explicit. `--num-cpu-workers N|auto`
+  overrides the config. Not the same as `--num-workers-*` flags.
 - `training.foreground_prob` (default 0.6; 2.x name: `dali_foreground_prob`,
   still read) is the chance a training patch is centered on foreground: a class
   is picked with equal weight among those present in the case, then a voxel of
@@ -465,6 +559,53 @@ Key rules:
   overridden.
 
 ---
+
+## Preprocessed Data and Zarr Planning
+
+Choose exactly one of `--numpy DIR` and `--zarr STORE` for `mist_preprocess`,
+`mist_train`, or `mist_run_all`; use the same format flag across stages.
+Recommend Zarr: `pip install "mist-medical[zarr]"` (Python 3.11+, Zarr
+`>=3.1.6,<4`). In the maintainers' tests it trains as fast as NumPy and takes
+about 8x less disk (KiTS: 255 GB as NumPy, about 30 GB as Zarr). NumPy remains
+supported. S3/Google Cloud stores also require `s3fs`/`gcsfs`.
+
+- **Layout:** a Zarr v3 store holds one group per case with `image`, `label`,
+  optional `dtm`, and `foreground/` coordinates. The root `mist_data_format`
+  attribute records the layout; NumPy uses `mist_data_format.json`. Training
+  rejects mismatched data flags, while older unmarked NumPy folders still work.
+- **Storage plan:** analysis initializes `preprocessing.zarr` with
+  `chunks: "auto"`, sharding, and Blosc/Zstd level 3 with byte shuffle.
+  Preprocessing compares bounded reads on the destination filesystem for
+  32/64/128/256 spatial chunk candidates clipped to median dimensions and a
+  decoded chunk limit. Within 25% of the fastest latency, it favors lower
+  estimated read amplification. Resolved layout goes under `preprocessing.zarr`
+  and measurements under `planning.storage`. `--zarr-chunks X Y Z` overrides
+  chunks; omitted `--zarr-shards` honors config. Older configs without a Zarr
+  section retain half-patch/64-voxel defaults. URL stores use conservative
+  chunks. Training never rechunks an existing store.
+- **Runtime plan:** after model/patch/batch/precision planning, GPU Zarr runs
+  calibrate automatic workers (4/8/12 candidates by default) in a subprocess
+  using disposable model/optimizer/RNG state and real augmented training steps.
+  Counts are bounded by CPU affinity, cgroup CPU/RAM limits, and GPUs. It
+  prefers the smallest count within 5% of best step time with little loader
+  waiting; otherwise it uses the best measured step time. Choices, compute/wait
+  measurements, and a fingerprint go under `planning.data_loading`. Identical
+  GPU/job limits can reuse a measured plan across nodes; changed fingerprint
+  inputs trigger calibration for automatic settings. Numeric explicit counts are
+  respected. NumPy, CPU-only, or failed calibration uses bounded defaults.
+- **Reader controls:** `training.hardware.zarr` holds `read_threads` (1–3),
+  `local_cache`, `max_open_files`, `index_cache_mb`, `prefetch_factor`, and
+  `planning` controls. Compatible local sharded stores use positioned chunk
+  reads and bounded open-file/index caches; other stores use standard Zarr.
+  These caches assume immutable stores and are separate from the OS page cache.
+- **Performance:** as fast as NumPy and about 8x smaller in the maintainers'
+  tests; decompression runs in the loader workers, which worker planning
+  accounts for. Distributed filesystems haven't been benchmarked yet. To compare
+  on a user's system, match the model, patch, batch and job limits.
+
+Source references: `mist/utils/zarr_config.py`,
+`mist/preprocessing/zarr_planning.py`, `mist/training/data_loading_planning.py`,
+`mist/data_loading/zarr_local.py`, and `docs/zarr_planning.md`.
 
 ## Supported Architectures
 
@@ -553,6 +694,10 @@ The planner picks valid sizes on its own, so these matter for hand-set patches.
 | `gsl`             | Composite                |      Yes      |
 | `volumetric_sddl` | Composite (experimental) |      No       |
 | `vessel_sddl`     | Composite (experimental) |      No       |
+
+Default Dice+CE is `0.5 * (Dice + CE)`, with squared-denominator soft Dice
+averaged over all classes, including background. Validation uses foreground-only
+Dice, whatever the training loss.
 
 For composite losses, use `--composite-loss-weighting constant/linear/cosine`.
 DTM losses require `--compute-dtms` at preprocess time.
@@ -689,6 +834,17 @@ mist_preprocess --results /path/to/results --numpy /path/to/numpy
 # Step 3: Train
 mist_train --results /path/to/results --numpy /path/to/numpy
 ```
+
+**Use a Zarr store with automatic loader planning:**
+
+```bash
+mist_analyze --data dataset.json --results /path/to/results
+mist_preprocess --results /path/to/results --zarr /path/to/data.zarr
+mist_train --results /path/to/results --zarr /path/to/data.zarr --num-cpu-workers auto
+```
+
+For an existing run, keep its analysis files and splits; start at preprocessing
+with a new destination instead of rerunning analysis.
 
 **Run only training with a custom model:**
 
@@ -1030,6 +1186,27 @@ decides which model is saved to `models/fold_{fold}.pt`:
   the lowest validation loss after exponential smoothing (decay 0.9). MIST warns
   if this leaves fewer than 5 validation cases.
 
+Validation scores whole volumes: sliding-window inference over each validation
+case, then soft Dice over the foreground classes. This is deliberate. Unlike
+nnU-Net's patch pseudo-Dice, it sees false positives away from the foreground
+and the seams between windows, so it is the better signal for choosing a model.
+Don't suggest replacing it with patch-based validation. If validation is slow,
+suggest a larger `validate_every` or a smaller `max_val_cases` (below). Since
+3.1 the Dice is computed in tiles on the CPU and summed over the whole volume
+(same formula), so large volumes no longer run the GPU out of memory.
+
+In 3.1, with `val_percent` 0, validation uses at most `training.max_val_cases`
+held-out cases (20 in new configs, `--max-val-cases`), chosen from `seed` and
+the fold, so every pass scores the same cases, and at least one per GPU. The
+last epoch isn't validated, since `test_on_fold` predicts every held-out case
+right after training. `null`, or a config without the key, validates the whole
+held-out fold. Splits (`val_percent` above 0) are never capped. Reported case:
+KiTS on one A100 trained at ~24 s per epoch, but each whole-fold validation (~98
+cases) took ~20 minutes, about 13 hours per fold at the defaults. To cap a run
+that is already training, stop it and run
+`mist_train --resume --max-val-cases 20` with a MIST that has the change; the
+setting is saved to `config.json`, and the curve shifts at the resume epoch.
+
 ---
 
 ## Accelerator Detection and Data Loaders
@@ -1047,12 +1224,13 @@ resolved value is persisted back to `config.json` (same pattern as
 - **`training.hardware.data_loader`**: always MIST's generic loader
   (`mist/data_loading/generic_loader.py`) since 3.0, which removed NVIDIA DALI.
   `"auto"` and `"dali"` (from 2.x configs) resolve to `"generic"`; `"dali"`
-  warns. It reads each patch with positioned reads from C-order `.npy` files, in
-  `DataLoader` workers that last the whole fold, and pads on the GPU. It only
-  extracts patches: augmentation runs in PyTorch on each batch on the training
-  device (`mist/data_loading/augmentation.py`). The `[dali]` and `[train]`
-  extras still install but are empty (removed in 4.0). Users who need DALI can
-  pin `mist-medical[dali]==2.4.1`, the last DALI release.
+  warns. It reads NumPy patches with positioned reads from C-order `.npy` files,
+  or Zarr patches through the configured reader, in `DataLoader` workers that
+  last the whole fold, and pads on the GPU. It only extracts patches:
+  augmentation runs in PyTorch on each batch on the training device
+  (`mist/data_loading/augmentation.py`). The `[dali]` and `[train]` extras still
+  install but are empty (removed in 4.0). Users who need DALI can pin
+  `mist-medical[dali]==2.4.1`, the last DALI release.
 - **`training.hardware.communication_backend`**: `"nccl"` on both CUDA and ROCm
   (ROCm routes `"nccl"` to RCCL transparently — no code change needed), `"gloo"`
   on CPU-only hardware. Defaults to `"auto"`; an explicit value is never
@@ -1077,11 +1255,12 @@ uses all GPUs visible to the process.
   extra flags needed.
 - **Port conflicts** (multiple concurrent jobs on same machine): change
   `training.hardware.master_port` in `config.json` to a unique value per job.
-- **Data loader worker count**: tune `training.hardware.num_cpu_workers` in
-  `config.json` (default: 4 per GPU since 3.0). On 2× A100 with LiTS, 4 workers
-  matched all cores and sped up the first epoch and validation. Training batches
-  use roughly `num_cpu_workers` × 4 batches of `/dev/shm` per GPU; in containers
-  give `--shm-size` enough room.
+- **Data loader worker count**: new 3.1 configs use `"auto"`; GPU Zarr runs
+  calibrate per-GPU counts, and NumPy/fallback uses up to four workers bounded
+  by CPU limits. `--num-cpu-workers N|auto` overrides the config. Shared memory
+  holds roughly workers × prefetch factor × decoded batch bytes per GPU; include
+  augmentation margins and optional DTMs. Zarr prefetch is configurable under
+  `training.hardware.zarr.prefetch_factor` (default 4).
 
 **What extra GPUs change:** more GPUs let MIST train on more data in the same or
 a similar amount of time; they don't shorten the run by default.
@@ -1112,10 +1291,11 @@ mist_finalize --results /shared/results
 
 ### Docker and containers
 
-The `mistmedical/mist` image (`:3.0.1`, `:latest`; pre-releases never move
-`latest`) has MIST, PyTorch 2.9.1, cuDNN 9.15 or later, and a C compiler for
-`torch.compile`. Other images build on it: MISFIT's (`mistmedical/misfit`) and
-MIST Glioma's (`mistmedical/mist-glioma`). Typical run:
+The `mistmedical/mist` image has MIST with Zarr support, PyTorch 2.9.1, cuDNN
+9.15 or later, and a C compiler for `torch.compile`. `latest` tracks stable
+releases; pre-releases never move it. Other images build on `mistmedical/mist`:
+MISFIT's (`mistmedical/misfit`) and MIST Glioma's (`mistmedical/mist-glioma`).
+Typical run:
 
 ```console
 docker run --rm -it -u $(id -u):$(id -g) --gpus all --ipc=host \
@@ -1145,6 +1325,30 @@ Kubernetes `runAsUser`, Apptainer/Singularity on HPC):
   or more).
 - **Shared memory:** `--ipc=host`, or a large `--shm-size`, for the data loader
   workers.
+
+---
+
+## Changes in 3.1.0
+
+- Zarr storage (recommended), automatic storage/worker planning, persistent
+  configuration, and optimized local sharded reads; see
+  [Preprocessed Data and Zarr Planning](#preprocessed-data-and-zarr-planning).
+- Bounded CPU whole-volume validation Dice and the monitoring case cap; see
+  [Custom Cross-Validation](#custom-cross-validation).
+- Full-volume GPU softmax OOM recovery using completed logits, streaming mean
+  TTA/model averaging, and CPU inverse flips; see the inference rules above.
+- **Corrected native-grid restoration:** reconstruct canonical origin/direction
+  from the original image and sample the actual physical grid, including crops
+  and oblique directions. This fixes offsets from flipping around rounded
+  resampled extents despite matching output headers. Default discrete prediction
+  uses linear probability interpolation along all axes, then streamed argmax;
+  optional probability export uses B-spline interpolation on the same grid.
+  Existing weights can regenerate predictions without retraining; on KiTS this
+  raised Dice by 5–6 points with the same weights, while LiTS barely changed.
+  Recompute metrics from earlier versions, and don't promise every metric
+  improves. References: `mist/inference/inference_utils.py`,
+  `tests/inference/test_restoration_reference_grid.py`, `docs/upgrading_3_1.md`.
+- Docker installs the Zarr extra and verifies its import.
 
 ---
 
