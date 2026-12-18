@@ -713,8 +713,8 @@ default 1; 2 matches the old `gsl` weights). Its logit gradient is about
 `w·(p − y)`, so confidently wrong voxels far from the boundary keep their
 gradient; `gsl`'s `(2e − e²)` form lost it. In small CPU tests every
 distance-weighted loss under-segmented small structures once α reached 0, so
-prefer an `end_val` above 0 for `bl`, `hdos` and `dwce`; this needs confirming
-on real data.
+decaying schedules now end at `end_val` 0.3 by default (after 3.1.0); this needs
+confirming on real data.
 
 SDDL notes (after 3.1.0): the surface term averages only over (sample, class)
 pairs whose target is non-empty (absent classes used to add a constant loss of 1
@@ -754,18 +754,19 @@ Composite losses blend a region term and a boundary/topology term:
 | `cosine`   | Same as linear but smoother. Recommended for `cldice` — skeleton term is unreliable early in training. |
 
 `linear` and `cosine` take `init_pause` (default 5), `start_val` (1.0), and
-`end_val` (0.0). α equals `start_val` for 0-based epochs `0..init_pause`
-inclusive, so the default holds 6 epochs; decay starts at epoch
-`init_pause + 1`. `constant` takes `value` (0.5). Without a schedule (`null`), α
-is 0.5. The CLI flag writes the schedule's default params to `config.json`;
-fine-tune them under `training.loss.composite_loss_weighting`:
+`end_val` (0.3 after 3.1.0; 0.0 in 3.1.0 and earlier, and an explicit 0.0 still
+works). α equals `start_val` for 0-based epochs `0..init_pause` inclusive, so
+the default holds 6 epochs; decay starts at epoch `init_pause + 1`. `constant`
+takes `value` (0.5). Without a schedule (`null`), α is 0.5. The CLI flag writes
+the schedule's default params to `config.json`; fine-tune them under
+`training.loss.composite_loss_weighting`:
 
 ```json
 "loss": {
   "name": "cldice",
   "composite_loss_weighting": {
     "name": "cosine",
-    "params": { "init_pause": 5, "start_val": 1.0, "end_val": 0.0 }
+    "params": { "init_pause": 5, "start_val": 1.0, "end_val": 0.3 }
   }
 }
 ```
@@ -1387,6 +1388,10 @@ These change loss values, so runs before and after don't compare directly.
   fixed at `cldice_alpha` (default 0.5).
 - **Added:** `training.loss.params` for loss constructor arguments (e.g.
   `{"tau_mm": 2.0}`), validated at startup.
+- **Changed:** `linear` and `cosine` alpha schedules default to `end_val` 0.3
+  instead of 0, so Dice + CE keeps weight to the end. Stored configs keep their
+  value. Reference: `DEFAULT_END_VAL` in
+  `mist/loss_functions/alpha_schedulers.py`.
 - **Changed:** DTMs measure distance in millimetres from the voxel spacing.
   Existing DTMs still train; recompute with `--compute-dtms` to update them.
 
