@@ -143,7 +143,7 @@ stops on an existing `config.json`. Use `mist_train --resume`.
                          Omitted: follows preprocessing.zarr.shards (default true)
 --num-workers-preprocess  Parallel workers (default: 1)
 --no-preprocess           Skip reorientation/cropping/resampling/normalization; save NIfTI arrays in the selected format
---compute-dtms            Compute signed distance transform maps (required for bl, hdos, gsl losses)
+--compute-dtms            Compute signed distance transform maps (required for bl, hdos, dwce losses)
 --overwrite               Replace a non-empty NumPy destination or existing Zarr store
 ```
 
@@ -691,7 +691,7 @@ The planner picks valid sizes on its own, so these matter for hand-set patches.
 | `cldice`          | Composite                |      No       |
 | `bl`              | Composite                |      Yes      |
 | `hdos`            | Composite                |      Yes      |
-| `gsl`             | Composite                |      Yes      |
+| `dwce`            | Composite                |      Yes      |
 | `volumetric_sddl` | Composite (experimental) |      No       |
 | `vessel_sddl`     | Composite (experimental) |      No       |
 
@@ -702,6 +702,21 @@ Dice, whatever the training loss.
 For composite losses, use `--composite-loss-weighting constant/linear/cosine`.
 DTM losses require `--compute-dtms` at preprocess time.
 
+`dwce` (distance-weighted cross-entropy) replaced `gsl` after 3.1.0: the `gsl`
+key now raises an error pointing to `dwce`. Per sample and foreground class it
+computes `sum_x w·BCE(p, y) / sum_x w` with `w = |dtm| ** power` (`power`
+default 1; 2 matches the old `gsl` weights). Its logit gradient is about
+`w·(p − y)`, so confidently wrong voxels far from the boundary keep their
+gradient; `gsl`'s `(2e − e²)` form lost it. In small CPU tests every
+distance-weighted loss under-segmented small structures once α reached 0, so
+prefer an `end_val` above 0 for `bl`, `hdos` and `dwce`; this needs confirming
+on real data.
+
+SDDL notes (after 3.1.0): the surface term averages only over (sample, class)
+pairs whose target is non-empty (absent classes used to add a constant loss of 1
+with no gradient), and `vessel_sddl` keeps its inner clDice blend at
+`cldice_alpha` (0.5) so the scheduled α only weights clDice vs. surface.
+
 ### Composite Loss Weighting Schedules
 
 Composite losses blend a region term and a boundary/topology term:
@@ -709,7 +724,7 @@ Composite losses blend a region term and a boundary/topology term:
 
 | Schedule   | When to use                                                                                            |
 | ---------- | ------------------------------------------------------------------------------------------------------ |
-| `constant` | Stable boundary term (bl, hdos, gsl with normalized DTMs). Default α=0.5.                              |
+| `constant` | Stable boundary term (bl, hdos, dwce with normalized DTMs). Default α=0.5.                             |
 | `linear`   | Gradually increase boundary term weight over training.                                                 |
 | `cosine`   | Same as linear but smoother. Recommended for `cldice` — skeleton term is unreliable early in training. |
 
@@ -1328,6 +1343,21 @@ Kubernetes `runAsUser`, Apptainer/Singularity on HPC):
 
 ---
 
+## Unreleased changes on main (after 3.1.0)
+
+These change loss values, so runs before and after don't compare directly.
+
+- **Breaking:** the generalized surface loss (`gsl`) was removed and replaced by
+  distance-weighted cross-entropy (`dwce`), which uses the same DTMs. Configs
+  that name `gsl` fail with a message pointing to `dwce`. Reference:
+  `mist/loss_functions/losses/distance_weighted_ce.py`.
+- **Fixed:** `volumetric_sddl` and `vessel_sddl` skip (sample, class) pairs with
+  an empty target in the surface term, instead of scoring them as a constant
+  loss of 1 with no gradient.
+- **Fixed:** `vessel_sddl` applied the scheduled α twice (effective weights α²
+  on Dice+CE, α(1−α) on clDice, 1−α on surface). The inner clDice blend is now
+  fixed at `cldice_alpha` (default 0.5).
+
 ## Changes in 3.1.0
 
 - Zarr storage (recommended), automatic storage/worker planning, persistent
@@ -1659,7 +1689,7 @@ frozensets on the `TrainerConstants` dataclass in
 
 ```python
 # inside class TrainerConstants
-DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "gsl", "my_loss"})
+DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "dwce", "my_loss"})
 COMPOSITE_LOSSES: frozenset[str] = frozenset({..., "my_loss"})
 SPACING_AWARE_LOSSES: frozenset[str] = frozenset({..., "my_loss"})
 ```
