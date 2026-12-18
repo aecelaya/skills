@@ -716,10 +716,20 @@ distance-weighted loss under-segmented small structures once α reached 0, so
 decaying schedules now end at `end_val` 0.3 by default (after 3.1.0); this needs
 confirming on real data.
 
-SDDL notes (after 3.1.0): the surface term averages only over (sample, class)
-pairs whose target is non-empty (absent classes used to add a constant loss of 1
-with no gradient), and `vessel_sddl` keeps its inner clDice blend at
-`cldice_alpha` (0.5) so the scheduled α only weights clDice vs. surface.
+SDDL surface term (after 3.1.0): per foreground class,
+`BandDice + far_weight · FarBCE`. The band B is the ground-truth surface
+(6-neighbour, both sides) dilated by an ellipsoid of radius `tau_mm` in mm
+(conv3d with a ball kernel, no gradient); BandDice =
+`1 − 2Σ_B p·y / (Σ_B p + Σ_B y)`, skipping pairs with no target surface; FarBCE
+is mean BCE outside B, so it also penalizes FPs in absent classes. Every voxel's
+gradient is ≈ `p − y`: none points the wrong way and none saturates. It replaced
+the 3.1.0 term (Dice of max-pool-dilated `p − erode(p)`), whose min/max pooling
+sent 5–10% of the gradient the wrong way and saturated on confident errors.
+Neither surface term helps a missed small structure that shares a class with a
+large one (~0.5% of gradient vs ~29% for Dice+CE), so keep the region term
+weighted. `vessel_sddl` keeps its inner clDice blend at `cldice_alpha` (0.5) so
+the scheduled α only weights clDice vs. surface. Reference: `SurfaceBandLogic`
+in `mist/loss_functions/losses/surface_dice_dilation.py`.
 
 ### Loss Parameters (`training.loss.params`, after 3.1.0)
 
@@ -731,13 +741,13 @@ silent). `sddl_spacing_xyz` is reserved (MIST sets it from
 `spatial_config.target_spacing`). `--loss` with a different loss clears
 `params`; on `--resume` a change is warned about.
 
-| Loss              | Parameters                                                                   |
-| ----------------- | ---------------------------------------------------------------------------- |
-| All               | `exclude_background` (default false)                                         |
-| `dwce`            | `power` (1)                                                                  |
-| `cldice`          | `iterations` (10), `smooth` (1.0)                                            |
-| `volumetric_sddl` | `tau_mm` (`"auto"`), `tau_safety_factor` (1.25), `boundary_ksize` (3), `eps` |
-| `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (0.5), `iterations`, `smooth`      |
+| Loss              | Parameters                                                                 |
+| ----------------- | -------------------------------------------------------------------------- |
+| All               | `exclude_background` (default false)                                       |
+| `dwce`            | `power` (1)                                                                |
+| `cldice`          | `iterations` (10), `smooth` (1.0)                                          |
+| `volumetric_sddl` | `tau_mm` (`"auto"`), `tau_safety_factor` (1.25), `far_weight` (1.0), `eps` |
+| `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (0.5), `iterations`, `smooth`    |
 
 References: `check_loss_params` in `mist/loss_functions/loss_registry.py`,
 `BaseTrainer._loss_params`.
@@ -1380,9 +1390,9 @@ These change loss values, so runs before and after don't compare directly.
   distance-weighted cross-entropy (`dwce`), which uses the same DTMs. Configs
   that name `gsl` fail with a message pointing to `dwce`. Reference:
   `mist/loss_functions/losses/distance_weighted_ce.py`.
-- **Fixed:** `volumetric_sddl` and `vessel_sddl` skip (sample, class) pairs with
-  an empty target in the surface term, instead of scoring them as a constant
-  loss of 1 with no gradient.
+- **Changed:** `volumetric_sddl` / `vessel_sddl` surface term is now band Dice
+  within `tau_mm` of the ground-truth surface plus mean BCE beyond it (see the
+  SDDL notes above). `boundary_ksize` removed; `far_weight` added.
 - **Fixed:** `vessel_sddl` applied the scheduled α twice (effective weights α²
   on Dice+CE, α(1−α) on clDice, 1−α on surface). The inner clDice blend is now
   fixed at `cldice_alpha` (default 0.5).
