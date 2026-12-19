@@ -743,11 +743,17 @@ silent). `sddl_spacing_xyz` is reserved (MIST sets it from
 
 | Loss              | Parameters                                                                 |
 | ----------------- | -------------------------------------------------------------------------- |
-| All               | `exclude_background` (default false)                                       |
+| All               | `exclude_background` (default false): Dice term only                       |
 | `dwce`            | `power` (1)                                                                |
 | `cldice`          | `iterations` (10), `smooth` (1.0)                                          |
 | `volumetric_sddl` | `tau_mm` (`"auto"`), `tau_safety_factor` (1.25), `far_weight` (1.0), `eps` |
 | `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (0.5), `iterations`, `smooth`    |
+
+`exclude_background` leaves class 0 out of the Dice term only. CE always keeps
+the background, and the boundary, distance, surface and clDice terms always
+drop it, so the flag means the same for every loss. It is opt-in, for A/B runs
+against the default. Don't combine it with `dice` alone: with no CE and no
+background class, false positives in patches with no foreground get no gradient.
 
 References: `check_loss_params` in `mist/loss_functions/loss_registry.py`,
 `BaseTrainer._loss_params`.
