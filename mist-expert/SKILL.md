@@ -700,8 +700,9 @@ The planner picks valid sizes on its own, so these matter for hand-set patches.
 | `vessel_sddl`     | Composite (experimental) |      No       |
 
 Default Dice+CE is `0.5 * (Dice + CE)`, with squared-denominator soft Dice
-averaged over all classes, including background. Validation uses foreground-only
-Dice, whatever the training loss.
+averaged over all classes, including background. `exclude_background` leaves the
+background out of the Dice term only; CE always keeps it. Validation uses
+foreground-only Dice, whatever the training loss.
 
 For composite losses, use `--composite-loss-weighting constant/linear/cosine`.
 DTM losses require `--compute-dtms` at preprocess time.
@@ -750,8 +751,8 @@ silent). `sddl_spacing_xyz` is reserved (MIST sets it from
 | `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (0.5), `iterations`, `smooth`    |
 
 `exclude_background` leaves class 0 out of the Dice term only. CE always keeps
-the background, and the boundary, distance, surface and clDice terms always
-drop it, so the flag means the same for every loss. It is opt-in, for A/B runs
+the background, and the boundary, distance, surface and clDice terms always drop
+it, so the flag means the same for every loss. It is opt-in, for A/B runs
 against the default. Don't combine it with `dice` alone: with no CE and no
 background class, false positives in patches with no foreground get no gradient.
 
